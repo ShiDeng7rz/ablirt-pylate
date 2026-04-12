@@ -1,0 +1,57 @@
+{
+  "benchmark_dir": "datasets\\benchmark_phase1_antibody_dedup_strict",
+  "output_dir": "datasets\\exports\\phase1_antibody_retrieval",
+  "table_summary": {
+    "benchmark_dir": "datasets\\benchmark_phase1_antibody_dedup_strict",
+    "antigens": 6906,
+    "antibodies": 7379,
+    "pairs": 7388,
+    "splits": {
+      "test": {
+        "pairs": 872,
+        "antigens": 849,
+        "antibodies": 869
+      },
+      "train": {
+        "pairs": 5698,
+        "antigens": 5258,
+        "antibodies": 5692
+      },
+      "val": {
+        "pairs": 818,
+        "antigens": 799,
+        "antibodies": 818
+      }
+    }
+  },
+  "formatter": {
+    "token_mode": "plain",
+    "antigen_prefix": "",
+    "heavy_prefix": "",
+    "light_prefix": "",
+    "chain_separator": " "
+  },
+  "train_export": {
+    "rows": 4000,
+    "sampling": "one_positive_per_query",
+    "query_group_by": "query_text",
+    "seed": 0,
+    "output_path": "datasets\\exports\\phase1_antibody_retrieval\\train\\train_pairs.tsv"
+  },
+  "val_export": {
+    "split": "val",
+    "corpus_scope": "split",
+    "documents": 818,
+    "queries": 799,
+    "relevance_pairs": 818,
+    "output_dir": "datasets\\exports\\phase1_antibody_retrieval\\val"
+  },
+  "test_export": {
+    "split": "test",
+    "corpus_scope": "split",
+    "documents": 869,
+    "queries": 849,
+    "relevance_pairs": 872,
+    "output_dir": "datasets\\exports\\phase1_antibody_retrieval\\test"
+  }
+}

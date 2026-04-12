@@ -1,0 +1,14 @@
+{
+  "benchmark_dir": "datasets\\benchmark_phase1_antibody_dedup_strict",
+  "output_path": "datasets\\exports\\phase1_antibody_retrieval_balanced\\train_pairs_cluster_cap64.tsv",
+  "metadata_path": "datasets\\exports\\phase1_antibody_retrieval_balanced\\train_pairs_cluster_cap64_metadata.tsv",
+  "cap": 64,
+  "seed": 0,
+  "sampling": "one_positive_per_query",
+  "query_group_by": "query_text",
+  "base_rows": 4000,
+  "balanced_rows": 2392,
+  "clusters": 271,
+  "clusters_over_cap": 6,
+  "top10_cluster_share_after_cap": 0.2533
+}

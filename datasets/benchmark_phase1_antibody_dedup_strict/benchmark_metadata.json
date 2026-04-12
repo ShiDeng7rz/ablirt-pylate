@@ -1,0 +1,10 @@
+{
+  "benchmark_name": "phase1_antibody_dedup_strict",
+  "antigen_clustering": {
+    "tool": "MMseqs2",
+    "cluster_column": "ag_cluster",
+    "min_seq_id": 0.8
+  },
+  "binder_filter": "antibody",
+  "note": "Recorded from project notes after benchmark generation. build_splits.py consumes precomputed ag_cluster values from antigen.tsv."
+}
