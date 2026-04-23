@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from ..utils.tensor import convert_to_tensor
 
@@ -11,6 +12,8 @@ def colbert_scores(
     documents_embeddings: list | np.ndarray | torch.Tensor,
     queries_mask: torch.Tensor | None = None,
     documents_mask: torch.Tensor | None = None,
+    query_projector=None,
+    document_projector=None,
 ) -> torch.Tensor:
     """Computes the ColBERT scores between queries and documents embeddings. The score is computed as the sum of maximum similarities
     between the query and the document.
@@ -67,10 +70,11 @@ def colbert_scores(
     queries_embeddings = convert_to_tensor(queries_embeddings)
     documents_embeddings = convert_to_tensor(documents_embeddings)
 
-    scores = torch.einsum(
-        "ash,bth->abst",
-        queries_embeddings,
-        documents_embeddings,
+    scores = colbert_similarity_maps(
+        queries_embeddings=queries_embeddings,
+        documents_embeddings=documents_embeddings,
+        query_projector=query_projector,
+        document_projector=document_projector,
     )
 
     if queries_mask is not None:
@@ -84,9 +88,163 @@ def colbert_scores(
     return scores
 
 
+def _project_embeddings(
+    embeddings: torch.Tensor,
+    projector,
+) -> torch.Tensor:
+    if projector is None:
+        return embeddings
+    return projector(embeddings)
+
+
+def colbert_similarity_maps(
+    queries_embeddings: list | np.ndarray | torch.Tensor,
+    documents_embeddings: list | np.ndarray | torch.Tensor,
+    query_projector=None,
+    document_projector=None,
+) -> torch.Tensor:
+    """Return token-token interaction maps for all query/document pairs."""
+    queries_embeddings = convert_to_tensor(queries_embeddings)
+    documents_embeddings = convert_to_tensor(documents_embeddings)
+    queries_embeddings = _project_embeddings(queries_embeddings, query_projector)
+    documents_embeddings = _project_embeddings(
+        documents_embeddings,
+        document_projector,
+    )
+    return torch.einsum(
+        "ash,bth->abst",
+        queries_embeddings,
+        documents_embeddings,
+    )
+
+
+def colbert_similarity_maps_pairwise(
+    queries_embeddings: list | np.ndarray | torch.Tensor,
+    documents_embeddings: list | np.ndarray | torch.Tensor,
+    query_projector=None,
+    document_projector=None,
+) -> torch.Tensor:
+    """Return token-token interaction maps for aligned query/document pairs."""
+    queries_embeddings = convert_to_tensor(queries_embeddings)
+    documents_embeddings = convert_to_tensor(documents_embeddings)
+    queries_embeddings = _project_embeddings(queries_embeddings, query_projector)
+    documents_embeddings = _project_embeddings(
+        documents_embeddings,
+        document_projector,
+    )
+    return torch.einsum(
+        "ash,ath->ast",
+        queries_embeddings,
+        documents_embeddings,
+    )
+
+
+def _mean_pool_embeddings(
+    embeddings: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if embeddings.ndim == 2:
+        return F.normalize(embeddings, p=2, dim=-1)
+    if embeddings.ndim != 3:
+        raise ValueError(
+            "Pooled scores expect embeddings with shape (batch, tokens, dim) "
+            f"or (batch, dim), got {tuple(embeddings.shape)}."
+        )
+    if mask is None:
+        mask = torch.ones(
+            embeddings.shape[:2],
+            dtype=torch.bool,
+            device=embeddings.device,
+        )
+    else:
+        mask = convert_to_tensor(mask).to(device=embeddings.device).bool()
+    weights = mask.to(dtype=embeddings.dtype).unsqueeze(-1)
+    pooled = (embeddings * weights).sum(dim=1)
+    counts = weights.sum(dim=1).clamp(min=1.0)
+    return F.normalize(pooled / counts, p=2, dim=-1)
+
+
+def pooled_scores(
+    queries_embeddings: list | np.ndarray | torch.Tensor,
+    documents_embeddings: list | np.ndarray | torch.Tensor,
+    queries_mask: torch.Tensor | None = None,
+    documents_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Computes dense bi-encoder scores by mean pooling token embeddings and taking dot products."""
+    queries_embeddings = convert_to_tensor(queries_embeddings)
+    documents_embeddings = convert_to_tensor(documents_embeddings)
+    queries_pooled = _mean_pool_embeddings(
+        embeddings=queries_embeddings,
+        mask=queries_mask,
+    )
+    documents_pooled = _mean_pool_embeddings(
+        embeddings=documents_embeddings,
+        mask=documents_mask,
+    )
+    return queries_pooled @ documents_pooled.T
+
+
+def _resolve_slot_mask(
+    embeddings: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    inferred_mask = embeddings.abs().sum(dim=-1) > 0
+    if mask is None:
+        return inferred_mask
+    provided_mask = convert_to_tensor(mask).to(device=embeddings.device).bool()
+    return torch.logical_and(provided_mask, inferred_mask)
+
+
+def slot_retrieval_scores(
+    queries_embeddings: list | np.ndarray | torch.Tensor,
+    documents_embeddings: list | np.ndarray | torch.Tensor,
+    queries_mask: torch.Tensor | None = None,
+    documents_mask: torch.Tensor | None = None,
+    query_slot_residue_mask: torch.Tensor | None = None,
+    document_slot_residue_mask: torch.Tensor | None = None,
+    query_slot_projector=None,
+    document_slot_projector=None,
+    query_projector=None,
+    document_projector=None,
+    normalize_projected_slots: bool = True,
+) -> torch.Tensor:
+    """Computes slot-based late-interaction scores for all query/document pairs."""
+    queries_embeddings = convert_to_tensor(queries_embeddings)
+    documents_embeddings = convert_to_tensor(documents_embeddings)
+    if query_slot_projector is None or document_slot_projector is None:
+        raise ValueError(
+            "slot_retrieval_scores requires query_slot_projector and "
+            "document_slot_projector."
+        )
+
+    query_mask = _resolve_slot_mask(queries_embeddings, queries_mask)
+    document_mask = _resolve_slot_mask(documents_embeddings, documents_mask)
+    query_slots, _ = query_slot_projector(
+        queries_embeddings,
+        query_mask,
+        slot_residue_mask=query_slot_residue_mask,
+    )
+    document_slots, _ = document_slot_projector(
+        documents_embeddings,
+        document_mask,
+        slot_residue_mask=document_slot_residue_mask,
+    )
+    query_slots = _project_embeddings(query_slots, query_projector)
+    document_slots = _project_embeddings(document_slots, document_projector)
+    if normalize_projected_slots:
+        query_slots = F.normalize(query_slots, p=2, dim=-1)
+        document_slots = F.normalize(document_slots, p=2, dim=-1)
+    slot_maps = torch.einsum("amd,bnd->abmn", query_slots, document_slots)
+    return slot_maps.max(dim=-1).values.sum(dim=-1)
+
+
 def colbert_scores_pairwise(
     queries_embeddings: torch.Tensor,
     documents_embeddings: torch.Tensor,
+    queries_mask: torch.Tensor | None = None,
+    documents_mask: torch.Tensor | None = None,
+    query_projector=None,
+    document_projector=None,
 ) -> torch.Tensor:
     """Computes the ColBERT score for each query-document pair. The score is computed as the sum of maximum similarities
     between the query and the document for corresponding pairs.
@@ -123,23 +281,19 @@ def colbert_scores_pairwise(
     tensor([  10.,  200., 3000.])
 
     """
-    scores = []
-
-    for query_embedding, document_embedding in zip(
-        queries_embeddings, documents_embeddings
-    ):
-        query_embedding = convert_to_tensor(query_embedding)
-        document_embedding = convert_to_tensor(document_embedding)
-
-        query_document_score = torch.einsum(
-            "sh,th->st",
-            query_embedding,
-            document_embedding,
-        )
-
-        scores.append(query_document_score.max(axis=-1).values.sum())
-
-    return torch.stack(scores, dim=0)
+    scores = colbert_similarity_maps_pairwise(
+        queries_embeddings=queries_embeddings,
+        documents_embeddings=documents_embeddings,
+        query_projector=query_projector,
+        document_projector=document_projector,
+    )
+    if queries_mask is not None:
+        queries_mask = convert_to_tensor(queries_mask)
+        scores = scores * queries_mask.unsqueeze(2)
+    if documents_mask is not None:
+        documents_mask = convert_to_tensor(documents_mask)
+        scores = scores * documents_mask.unsqueeze(1)
+    return scores.max(axis=-1).values.sum(axis=-1)
 
 
 def colbert_kd_scores(

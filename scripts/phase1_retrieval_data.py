@@ -50,6 +50,66 @@ def write_jsonl(path: Path, rows: Iterable[dict]) -> None:
             handle.write(json.dumps(row, ensure_ascii=True) + "\n")
 
 
+def load_safe_hard_negative_ids(path: str | Path) -> dict[str, list[str]]:
+    hard_negative_path = Path(path)
+    hard_negative_ids_by_query: dict[str, list[str]] = {}
+    with hard_negative_path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            query_id = row.get("query_id")
+            if not query_id:
+                raise ValueError(
+                    f"Missing query_id in hard negative JSONL at line {line_number}."
+                )
+            seen_ids: set[str] = set()
+            safe_ids = []
+            for ab_id in row.get("safe_hard_negative_ids", []):
+                if ab_id and ab_id not in seen_ids:
+                    safe_ids.append(ab_id)
+                    seen_ids.add(ab_id)
+            hard_negative_ids_by_query[query_id] = safe_ids
+    return hard_negative_ids_by_query
+
+
+def _validate_binary_label_string(
+    label: str,
+    expected_length: int,
+    field_name: str,
+    pair_id: str,
+) -> None:
+    if len(label) != expected_length:
+        raise ValueError(
+            f"{field_name} length mismatch for pair_id={pair_id}: "
+            f"expected {expected_length}, got {len(label)}."
+        )
+    invalid_values = set(label) - {"0", "1"}
+    if invalid_values:
+        raise ValueError(
+            f"{field_name} contains non-binary values for pair_id={pair_id}: "
+            f"{sorted(invalid_values)}."
+        )
+
+
+def _or_binary_label_strings(left: str | None, right: str) -> str:
+    if left is None:
+        return right
+    if len(left) != len(right):
+        raise ValueError(
+            "Cannot union contact labels with different lengths: "
+            f"{len(left)} vs {len(right)}."
+        )
+    return "".join("1" if a == "1" or b == "1" else "0" for a, b in zip(left, right))
+
+
+@dataclass(frozen=True)
+class ContactLabelMaps:
+    epitope_by_ag_id: dict[str, str]
+    paratope_h_by_ab_id: dict[str, str]
+    paratope_l_by_ab_id: dict[str, str]
+
+
 @dataclass(frozen=True)
 class BenchmarkPaths:
     benchmark_dir: Path
@@ -75,6 +135,8 @@ class BenchmarkPaths:
 @dataclass(frozen=True)
 class SequenceFormatterConfig:
     token_mode: str = "plain"
+    antigen_token_mode: str | None = None
+    antibody_token_mode: str | None = None
     antigen_prefix: str = ""
     heavy_prefix: str = ""
     light_prefix: str = ""
@@ -85,11 +147,16 @@ class SequenceFormatterConfig:
 class SequenceFormatter:
     def __init__(self, config: SequenceFormatterConfig | None = None) -> None:
         self.config = config if config is not None else SequenceFormatterConfig()
-        if self.config.token_mode not in {"plain", "space"}:
-            raise ValueError(
-                "token_mode must be either 'plain' or 'space', "
-                f"got {self.config.token_mode!r}."
-            )
+        for name, token_mode in {
+            "token_mode": self.config.token_mode,
+            "antigen_token_mode": self.config.antigen_token_mode,
+            "antibody_token_mode": self.config.antibody_token_mode,
+        }.items():
+            if token_mode is not None and token_mode not in {"plain", "space"}:
+                raise ValueError(
+                    f"{name} must be either 'plain' or 'space', "
+                    f"got {token_mode!r}."
+                )
 
     def _normalize_sequence(self, sequence: str) -> str:
         normalized = sequence.replace(" ", "").strip()
@@ -97,11 +164,12 @@ class SequenceFormatter:
             normalized = normalized.upper()
         return normalized
 
-    def _tokenize_sequence(self, sequence: str) -> str:
+    def _tokenize_sequence(self, sequence: str, token_mode: str | None = None) -> str:
         normalized = self._normalize_sequence(sequence)
         if not normalized:
             return ""
-        if self.config.token_mode == "plain":
+        effective_token_mode = token_mode or self.config.token_mode
+        if effective_token_mode == "plain":
             return normalized
         return " ".join(normalized)
 
@@ -112,12 +180,21 @@ class SequenceFormatter:
         return f"{prefix}{text}" if prefix else text
 
     def format_antigen(self, antigen_row: dict[str, str]) -> str:
-        antigen_text = self._tokenize_sequence(antigen_row.get("ag_seq", ""))
+        antigen_text = self._tokenize_sequence(
+            antigen_row.get("ag_seq", ""),
+            token_mode=self.config.antigen_token_mode,
+        )
         return self._apply_prefix(self.config.antigen_prefix, antigen_text)
 
     def format_antibody(self, antibody_row: dict[str, str]) -> str:
-        heavy_text = self._tokenize_sequence(antibody_row.get("ab_h_seq", ""))
-        light_text = self._tokenize_sequence(antibody_row.get("ab_l_seq", ""))
+        heavy_text = self._tokenize_sequence(
+            antibody_row.get("ab_h_seq", ""),
+            token_mode=self.config.antibody_token_mode,
+        )
+        light_text = self._tokenize_sequence(
+            antibody_row.get("ab_l_seq", ""),
+            token_mode=self.config.antibody_token_mode,
+        )
         pieces = [
             self._apply_prefix(self.config.heavy_prefix, heavy_text),
             self._apply_prefix(self.config.light_prefix, light_text),
@@ -352,6 +429,123 @@ class RetrievalDatasetBuilder:
                 )
 
         return training_examples
+
+    def build_union_contact_label_maps(self, split: str) -> ContactLabelMaps:
+        epitope_by_ag_id: dict[str, str] = {}
+        paratope_h_by_ab_id: dict[str, str] = {}
+        paratope_l_by_ab_id: dict[str, str] = {}
+
+        for pair_row in self.tables.get_split_pairs(split):
+            if pair_row.get("is_structure_supervised") != "1":
+                continue
+
+            pair_id = pair_row["pair_id"]
+            antigen_row = self.tables.get_antigen(pair_row["ag_id"])
+            antibody_row = self.tables.get_antibody(pair_row["ab_id"])
+            epitope_labels = pair_row.get("epitope_labels", "")
+            paratope_h_labels = pair_row.get("paratope_h_labels", "")
+            paratope_l_labels = pair_row.get("paratope_l_labels", "")
+
+            _validate_binary_label_string(
+                epitope_labels,
+                expected_length=len(antigen_row.get("ag_seq", "")),
+                field_name="epitope_labels",
+                pair_id=pair_id,
+            )
+            _validate_binary_label_string(
+                paratope_h_labels,
+                expected_length=len(antibody_row.get("ab_h_seq", "")),
+                field_name="paratope_h_labels",
+                pair_id=pair_id,
+            )
+            _validate_binary_label_string(
+                paratope_l_labels,
+                expected_length=len(antibody_row.get("ab_l_seq", "")),
+                field_name="paratope_l_labels",
+                pair_id=pair_id,
+            )
+
+            ag_id = pair_row["ag_id"]
+            ab_id = pair_row["ab_id"]
+            epitope_by_ag_id[ag_id] = _or_binary_label_strings(
+                epitope_by_ag_id.get(ag_id),
+                epitope_labels,
+            )
+            paratope_h_by_ab_id[ab_id] = _or_binary_label_strings(
+                paratope_h_by_ab_id.get(ab_id),
+                paratope_h_labels,
+            )
+            paratope_l_by_ab_id[ab_id] = _or_binary_label_strings(
+                paratope_l_by_ab_id.get(ab_id),
+                paratope_l_labels,
+            )
+
+        return ContactLabelMaps(
+            epitope_by_ag_id=epitope_by_ag_id,
+            paratope_h_by_ab_id=paratope_h_by_ab_id,
+            paratope_l_by_ab_id=paratope_l_by_ab_id,
+        )
+
+    def attach_contact_labels(
+        self,
+        rows: list[dict[str, str]],
+        contact_label_maps: ContactLabelMaps,
+    ) -> list[dict[str, str]]:
+        rows_with_contact_labels = []
+        for row in rows:
+            updated_row = dict(row)
+            updated_row["query_contact_labels"] = (
+                contact_label_maps.epitope_by_ag_id.get(row["query_id"], "")
+            )
+            updated_row["positive_contact_h_labels"] = (
+                contact_label_maps.paratope_h_by_ab_id.get(row["positive_id"], "")
+            )
+            updated_row["positive_contact_l_labels"] = (
+                contact_label_maps.paratope_l_by_ab_id.get(row["positive_id"], "")
+            )
+            rows_with_contact_labels.append(updated_row)
+        return rows_with_contact_labels
+
+    def attach_hard_negatives(
+        self,
+        rows: list[dict[str, str]],
+        hard_negative_ids_by_query: dict[str, list[str]],
+        hard_negatives_per_query: int,
+        selection: str = "first",
+        seed: int = 0,
+    ) -> list[dict[str, str]]:
+        if hard_negatives_per_query <= 0:
+            return list(rows)
+        if selection not in {"first", "random"}:
+            raise ValueError(
+                "selection must be 'first' or 'random', "
+                f"got {selection!r}."
+            )
+
+        rows_with_negatives = []
+        for row in rows:
+            candidate_ids = list(hard_negative_ids_by_query.get(row["query_id"], []))
+            if selection == "random" and len(candidate_ids) > hard_negatives_per_query:
+                rng = random.Random(f"{seed}:{row['query_id']}")
+                candidate_ids = rng.sample(candidate_ids, k=hard_negatives_per_query)
+            else:
+                candidate_ids = candidate_ids[:hard_negatives_per_query]
+
+            selected_ids = [
+                ab_id for ab_id in candidate_ids if ab_id in self.tables.antibody_by_id
+            ]
+            updated_row = dict(row)
+            updated_row["hard_negative_ids"] = "|".join(selected_ids)
+            for index in range(hard_negatives_per_query):
+                hard_negative_id = selected_ids[index] if index < len(selected_ids) else ""
+                updated_row[f"hard_negative_{index}"] = (
+                    self.get_document_text(hard_negative_id)
+                    if hard_negative_id
+                    else ""
+                )
+            rows_with_negatives.append(updated_row)
+
+        return rows_with_negatives
 
     def build_ir_dataset(
         self,
