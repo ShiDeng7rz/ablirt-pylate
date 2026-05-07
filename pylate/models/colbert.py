@@ -6,10 +6,12 @@ import logging
 import math
 import os
 import string
+from pathlib import Path
 from typing import Iterable, Literal, Optional
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from numpy import ndarray
 from scipy.cluster import hierarchy
 from sentence_transformers import SentenceTransformer
@@ -22,7 +24,12 @@ from tqdm.autonotebook import trange
 from transformers.utils import cached_file
 
 from ..hf_hub.model_card import PylateModelCardData
-from ..scores import SimilarityFunction
+from ..scores import (
+    SimilarityFunction,
+    colbert_scores,
+    colbert_similarity_maps_pairwise,
+    slot_retrieval_scores,
+)
 from ..utils import _start_multi_process_pool
 from .Dense import Dense
 
@@ -31,6 +38,214 @@ logger = logging.getLogger(__name__)
 
 __version__ = "3.0.0"
 __MODEL_HUB_ORGANIZATION__ = "sentence-transformers"
+
+
+DOCUMENT_ENCODER_STATE_NAME = "document_encoder_state.pt"
+DOCUMENT_ENCODER_DIR_NAME = "document_encoder"
+CONTACT_HEAD_STATE_NAME = "contact_head_state.pt"
+CONTACT_ORACLE_READOUT_STATE_NAME = "contact_oracle_readout_state.pt"
+INTERACTION_SCORER_STATE_NAME = "interaction_scorer_state.pt"
+SLOT_RETRIEVAL_STATE_NAME = "slot_retrieval_state.pt"
+DEFAULT_ENCODER_ARCHITECTURE = "shared_esm"
+ENCODER_ARCHITECTURES = {"shared_esm", "dual_esm", "esm_igbert"}
+DEFAULT_SCORING_ARCHITECTURE = "colbert"
+SCORING_ARCHITECTURES = {
+    "colbert",
+    "pooled",
+    "contact_oracle_pooled",
+    "contact_oracle_pma",
+    "slot_retrieval",
+}
+DEFAULT_POOLED_SCORER = "dot"
+POOLED_SCORERS = {"dot", "bilinear_lowrank", "bilinear_block_diag"}
+DEFAULT_INTERACTION_SCORER = "dot"
+INTERACTION_SCORERS = {"dot", "bilinear_lowrank"}
+
+
+class ContactPMAReadout(nn.Module):
+    """Single-step PMA-style attention readout over masked token embeddings."""
+
+    def __init__(
+        self,
+        embedding_size: int,
+        num_seeds: int = 1,
+        num_heads: int = 4,
+    ) -> None:
+        super().__init__()
+        if num_seeds <= 0:
+            raise ValueError("pma_num_seeds must be > 0.")
+        if num_heads <= 0:
+            raise ValueError("pma_num_heads must be > 0.")
+        if embedding_size % num_heads != 0:
+            raise ValueError(
+                "PMA embedding dimension must be divisible by pma_num_heads: "
+                f"{embedding_size} vs {num_heads}."
+            )
+        self.embedding_size = embedding_size
+        self.num_seeds = num_seeds
+        self.num_heads = num_heads
+        self.head_dim = embedding_size // num_heads
+        self.seeds = nn.Parameter(torch.empty(num_seeds, embedding_size))
+        self.query = nn.Linear(embedding_size, embedding_size)
+        self.key_value = nn.Linear(embedding_size, 2 * embedding_size)
+        self.output = nn.Linear(embedding_size, embedding_size)
+        self.output_norm = nn.LayerNorm(embedding_size)
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.normal_(self.seeds, std=0.02)
+
+    def forward(
+        self,
+        token_embeddings: torch.Tensor,
+        contact_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        if token_embeddings.ndim != 3:
+            raise ValueError(
+                "ContactPMAReadout expects token embeddings with shape "
+                f"(batch, tokens, dim), got {tuple(token_embeddings.shape)}."
+            )
+        if contact_mask.shape != token_embeddings.shape[:2]:
+            raise ValueError(
+                "ContactPMAReadout mask must match token dimensions, got "
+                f"{tuple(contact_mask.shape)} and {tuple(token_embeddings.shape[:2])}."
+            )
+        contact_mask = contact_mask.to(device=token_embeddings.device).bool()
+        empty_rows = ~contact_mask.any(dim=1)
+        if empty_rows.any():
+            contact_mask = contact_mask.clone()
+            contact_mask[empty_rows] = True
+
+        batch_size = token_embeddings.size(0)
+        seeds = self.seeds.unsqueeze(0).expand(batch_size, -1, -1)
+        queries = self.query(seeds).view(
+            batch_size,
+            self.num_seeds,
+            self.num_heads,
+            self.head_dim,
+        )
+        keys, values = self.key_value(token_embeddings).chunk(2, dim=-1)
+        keys = keys.view(
+            batch_size,
+            token_embeddings.size(1),
+            self.num_heads,
+            self.head_dim,
+        )
+        values = values.view(
+            batch_size,
+            token_embeddings.size(1),
+            self.num_heads,
+            self.head_dim,
+        )
+        attention = torch.einsum("bshd,blhd->bshl", queries, keys)
+        attention = attention / math.sqrt(self.head_dim)
+        attention = attention.masked_fill(
+            ~contact_mask[:, None, None, :],
+            torch.finfo(attention.dtype).min,
+        )
+        weights = attention.softmax(dim=-1)
+        pooled = torch.einsum("bshl,blhd->bshd", weights, values)
+        pooled = pooled.reshape(batch_size, self.num_seeds, self.embedding_size)
+        pooled = pooled.mean(dim=1)
+        pooled = self.output_norm(self.output(pooled))
+        return F.normalize(pooled, p=2, dim=-1)
+
+
+class LatentSlotProjector(nn.Module):
+    """Pool residue embeddings into a fixed set of latent interface slots."""
+
+    def __init__(
+        self,
+        input_dim: int,
+        slot_dim: int,
+        num_slots: int,
+    ) -> None:
+        super().__init__()
+        if slot_dim <= 0:
+            raise ValueError("slot_dim must be > 0.")
+        if num_slots <= 0:
+            raise ValueError("num_slots must be > 0.")
+        self.input_dim = input_dim
+        self.slot_dim = slot_dim
+        self.num_slots = num_slots
+        self.residue_projection = nn.Linear(input_dim, slot_dim, bias=False)
+        self.slot_queries = nn.Parameter(torch.empty(num_slots, slot_dim))
+        self.reset_parameters()
+
+    def reset_parameters(self) -> None:
+        nn.init.xavier_uniform_(self.residue_projection.weight)
+        nn.init.normal_(self.slot_queries, std=0.02)
+
+    def forward(
+        self,
+        residue_embeddings: torch.Tensor,
+        residue_mask: torch.Tensor,
+        slot_residue_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if residue_embeddings.ndim != 3:
+            raise ValueError(
+                "LatentSlotProjector expects embeddings with shape "
+                f"(batch, residues, dim), got {tuple(residue_embeddings.shape)}."
+            )
+        if residue_mask.shape != residue_embeddings.shape[:2]:
+            raise ValueError(
+                "LatentSlotProjector residue_mask must match token dimensions, got "
+                f"{tuple(residue_mask.shape)} and {tuple(residue_embeddings.shape[:2])}."
+            )
+        residue_mask = residue_mask.to(device=residue_embeddings.device).bool()
+        if slot_residue_mask is not None:
+            if slot_residue_mask.shape != (
+                residue_embeddings.shape[0],
+                self.num_slots,
+                residue_embeddings.shape[1],
+            ):
+                raise ValueError(
+                    "LatentSlotProjector slot_residue_mask must have shape "
+                    "(batch, num_slots, residues), got "
+                    f"{tuple(slot_residue_mask.shape)} for embeddings "
+                    f"{tuple(residue_embeddings.shape)}."
+                )
+            slot_residue_mask = slot_residue_mask.to(
+                device=residue_embeddings.device,
+            ).bool()
+            slot_residue_mask = torch.logical_and(
+                slot_residue_mask,
+                residue_mask.unsqueeze(1),
+            )
+            empty_slot_rows = ~slot_residue_mask.any(dim=-1, keepdim=True)
+            slot_residue_mask = torch.where(
+                empty_slot_rows,
+                residue_mask.unsqueeze(1).expand_as(slot_residue_mask),
+                slot_residue_mask,
+            )
+        projected = self.residue_projection(residue_embeddings)
+        empty_rows = ~residue_mask.any(dim=1)
+        if empty_rows.any():
+            residue_mask = residue_mask.clone()
+            residue_mask[empty_rows, 0] = True
+            if slot_residue_mask is not None:
+                slot_residue_mask = slot_residue_mask.clone()
+                slot_residue_mask[empty_rows, :, 0] = True
+        effective_mask = (
+            residue_mask.unsqueeze(1)
+            if slot_residue_mask is None
+            else slot_residue_mask
+        )
+        attention_logits = torch.einsum(
+            "bsd,md->bms",
+            projected,
+            self.slot_queries,
+        ) / math.sqrt(self.slot_dim)
+        attention_logits = attention_logits.masked_fill(
+            ~effective_mask,
+            torch.finfo(projected.dtype).min,
+        )
+        attention = torch.softmax(attention_logits, dim=-1)
+        attention = attention * effective_mask.to(dtype=projected.dtype)
+        attention = attention / attention.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        slots = torch.einsum("bms,bsd->bmd", attention, projected)
+        slots = F.normalize(slots, p=2, dim=-1)
+        return slots, attention
 
 
 class ColBERT(SentenceTransformer):
@@ -215,6 +430,24 @@ class ColBERT(SentenceTransformer):
         do_query_expansion: bool | None = None,
         attend_to_expansion_tokens: bool | None = None,
         skiplist_words: list[str] | None = None,
+        encoder_sharing: str | None = None,
+        encoder_architecture: str | None = None,
+        query_model_name_or_path: str | None = None,
+        document_model_name_or_path: str | None = None,
+        contact_supervision: bool | None = None,
+        scoring_architecture: str | None = None,
+        pooled_scorer: str | None = None,
+        interaction_scorer: str | None = None,
+        interaction_rank: int | None = None,
+        pma_num_seeds: int | None = None,
+        pma_num_heads: int | None = None,
+        bilinear_rank: int | None = None,
+        num_query_slots: int | None = None,
+        num_document_slots: int | None = None,
+        slot_dim: int | None = None,
+        slot_compatibility: str | None = None,
+        slot_compatibility_rank: int | None = None,
+        slot_normalize_projections: bool | None = None,
         model_kwargs: dict | None = None,
         tokenizer_kwargs: dict | None = None,
         config_kwargs: dict | None = None,
@@ -227,6 +460,24 @@ class ColBERT(SentenceTransformer):
         self.do_query_expansion = do_query_expansion
         self.attend_to_expansion_tokens = attend_to_expansion_tokens
         self.skiplist_words = skiplist_words
+        requested_encoder_sharing = encoder_sharing
+        requested_encoder_architecture = encoder_architecture
+        requested_query_model_name_or_path = query_model_name_or_path
+        requested_document_model_name_or_path = document_model_name_or_path
+        requested_contact_supervision = contact_supervision
+        requested_scoring_architecture = scoring_architecture
+        requested_pooled_scorer = pooled_scorer
+        requested_interaction_scorer = interaction_scorer
+        requested_interaction_rank = interaction_rank
+        requested_pma_num_seeds = pma_num_seeds
+        requested_pma_num_heads = pma_num_heads
+        requested_bilinear_rank = bilinear_rank
+        requested_num_query_slots = num_query_slots
+        requested_num_document_slots = num_document_slots
+        requested_slot_dim = slot_dim
+        requested_slot_compatibility = slot_compatibility
+        requested_slot_compatibility_rank = slot_compatibility_rank
+        requested_slot_normalize_projections = slot_normalize_projections
         model_card_data = model_card_data or PylateModelCardData()
         if similarity_fn_name is None:
             similarity_fn_name = "MaxSim"
@@ -459,12 +710,972 @@ class ColBERT(SentenceTransformer):
         if not self.do_query_expansion:
             self.attend_to_expansion_tokens = False
 
+        model_config = getattr(self, "_model_config", {})
+        config_encoder_sharing = model_config.get("encoder_sharing")
+        config_encoder_architecture = model_config.get("encoder_architecture")
+        self.encoder_architecture = (
+            requested_encoder_architecture
+            or config_encoder_architecture
+            or (
+                "dual_esm"
+                if (requested_encoder_sharing or config_encoder_sharing) == "dual"
+                else DEFAULT_ENCODER_ARCHITECTURE
+            )
+        )
+        if self.encoder_architecture not in ENCODER_ARCHITECTURES:
+            raise ValueError(
+                "encoder_architecture must be one of "
+                f"{sorted(ENCODER_ARCHITECTURES)}, got {self.encoder_architecture!r}."
+            )
+        self.encoder_sharing = (
+            "shared" if self.encoder_architecture == "shared_esm" else "dual"
+        )
+        self.scoring_architecture = (
+            requested_scoring_architecture
+            or model_config.get("scoring_architecture")
+            or DEFAULT_SCORING_ARCHITECTURE
+        )
+        if self.scoring_architecture not in SCORING_ARCHITECTURES:
+            raise ValueError(
+                "scoring_architecture must be one of "
+                f"{sorted(SCORING_ARCHITECTURES)}, got {self.scoring_architecture!r}."
+            )
+        self.pooled_scorer = (
+            requested_pooled_scorer
+            or model_config.get("pooled_scorer")
+            or DEFAULT_POOLED_SCORER
+        )
+        if self.pooled_scorer not in POOLED_SCORERS:
+            raise ValueError(
+                "pooled_scorer must be one of "
+                f"{sorted(POOLED_SCORERS)}, got {self.pooled_scorer!r}."
+            )
+        if self.pooled_scorer == "bilinear_block_diag":
+            raise NotImplementedError(
+                "pooled_scorer='bilinear_block_diag' is reserved but not "
+                "implemented in this step. Use dot or bilinear_lowrank."
+            )
+        self.interaction_scorer = (
+            requested_interaction_scorer
+            or model_config.get("interaction_scorer")
+            or DEFAULT_INTERACTION_SCORER
+        )
+        if self.interaction_scorer not in INTERACTION_SCORERS:
+            raise ValueError(
+                "interaction_scorer must be one of "
+                f"{sorted(INTERACTION_SCORERS)}, got {self.interaction_scorer!r}."
+            )
+        self.pma_num_seeds = int(
+            requested_pma_num_seeds
+            if requested_pma_num_seeds is not None
+            else model_config.get("pma_num_seeds", 1)
+        )
+        self.pma_num_heads = int(
+            requested_pma_num_heads
+            if requested_pma_num_heads is not None
+            else model_config.get("pma_num_heads", 4)
+        )
+        self.bilinear_rank = int(
+            requested_bilinear_rank
+            if requested_bilinear_rank is not None
+            else model_config.get("bilinear_rank", 64)
+        )
+        self.interaction_rank = int(
+            requested_interaction_rank
+            if requested_interaction_rank is not None
+            else model_config.get("interaction_rank", 64)
+        )
+        self.num_query_slots = int(
+            requested_num_query_slots
+            if requested_num_query_slots is not None
+            else model_config.get("num_query_slots", 8)
+        )
+        self.num_document_slots = int(
+            requested_num_document_slots
+            if requested_num_document_slots is not None
+            else model_config.get("num_document_slots", 8)
+        )
+        self.slot_dim = int(
+            requested_slot_dim
+            if requested_slot_dim is not None
+            else model_config.get("slot_dim", 128)
+        )
+        self.slot_compatibility = (
+            requested_slot_compatibility
+            or model_config.get("slot_compatibility")
+            or "bilinear_lowrank"
+        )
+        self.slot_compatibility_rank = int(
+            requested_slot_compatibility_rank
+            if requested_slot_compatibility_rank is not None
+            else model_config.get("slot_compatibility_rank", 64)
+        )
+        self.slot_normalize_projections = bool(
+            requested_slot_normalize_projections
+            if requested_slot_normalize_projections is not None
+            else model_config.get("slot_normalize_projections", True)
+        )
+        if self.pma_num_seeds <= 0:
+            raise ValueError("pma_num_seeds must be > 0.")
+        if self.pma_num_heads <= 0:
+            raise ValueError("pma_num_heads must be > 0.")
+        if self.bilinear_rank <= 0:
+            raise ValueError("bilinear_rank must be > 0.")
+        if self.interaction_rank <= 0:
+            raise ValueError("interaction_rank must be > 0.")
+        if self.num_query_slots <= 0:
+            raise ValueError("num_query_slots must be > 0.")
+        if self.num_document_slots <= 0:
+            raise ValueError("num_document_slots must be > 0.")
+        if self.slot_dim <= 0:
+            raise ValueError("slot_dim must be > 0.")
+        if self.slot_compatibility_rank <= 0:
+            raise ValueError("slot_compatibility_rank must be > 0.")
+        if self.slot_compatibility != "bilinear_lowrank":
+            raise ValueError(
+                "slot_compatibility must be 'bilinear_lowrank', got "
+                f"{self.slot_compatibility!r}."
+            )
+        if (
+            self.scoring_architecture == "slot_retrieval"
+            and self.encoder_architecture != "esm_igbert"
+        ):
+            raise ValueError(
+                "slot_retrieval currently requires encoder_architecture='esm_igbert'."
+            )
+        self.query_model_name_or_path = (
+            requested_query_model_name_or_path
+            or model_config.get("query_model_name_or_path")
+            or model_name_or_path
+        )
+        self.document_model_name_or_path = (
+            requested_document_model_name_or_path
+            or model_config.get("document_model_name_or_path")
+            or self.query_model_name_or_path
+        )
+        if self.encoder_architecture != "shared_esm":
+            self._init_document_encoder(
+                model_name_or_path=model_name_or_path,
+                device=device,
+                loaded_from_dual_checkpoint=(
+                    config_encoder_sharing == "dual"
+                    or config_encoder_architecture in {"dual_esm", "esm_igbert"}
+                ),
+                cache_folder=cache_folder,
+                revision=revision,
+                local_files_only=local_files_only,
+                token=token,
+                use_auth_token=use_auth_token,
+                trust_remote_code=trust_remote_code,
+                model_kwargs=model_kwargs,
+                tokenizer_kwargs=tokenizer_kwargs,
+                config_kwargs=config_kwargs,
+                embedding_size=self[-1].out_features,
+                bias=bias,
+            )
+        config_contact_supervision = model_config.get("contact_supervision", False)
+        self.contact_supervision = (
+            requested_contact_supervision
+            if requested_contact_supervision is not None
+            else bool(config_contact_supervision)
+        )
+        if self.contact_supervision:
+            self._init_contact_heads(
+                embedding_size=self[-1].out_features,
+                model_name_or_path=model_name_or_path,
+                device=device,
+            )
+        if self.scoring_architecture == "contact_oracle_pma":
+            self._init_contact_oracle_readout(
+                embedding_size=self[-1].out_features,
+                model_name_or_path=model_name_or_path,
+                device=device,
+            )
+        if self.interaction_scorer == "bilinear_lowrank":
+            self._init_interaction_scorer(
+                query_embedding_size=self[-1].out_features,
+                document_embedding_size=self[-1].out_features,
+                model_name_or_path=model_name_or_path,
+                device=device,
+            )
+        if self.scoring_architecture == "slot_retrieval":
+            self._init_slot_retrieval_modules(
+                query_embedding_size=self._module_output_dim(self[-1]),
+                document_embedding_size=self._module_output_dim(self._document_last_module())
+                if self.document_modules is not None
+                else self._module_output_dim(self[-1]),
+                model_name_or_path=model_name_or_path,
+                device=device,
+                loaded_from_slot_checkpoint=(
+                    model_config.get("scoring_architecture") == "slot_retrieval"
+                ),
+            )
+
     @staticmethod
     def load(input_path) -> "ColBERT":
         return ColBERT(model_name_or_path=input_path)
 
     def __len__(self) -> int:
         return len(self._modules)
+
+    @property
+    def document_modules(self) -> nn.ModuleDict | None:
+        return self.__dict__.get("_document_modules")
+
+    @property
+    def contact_heads(self) -> nn.ModuleDict | None:
+        return self.__dict__.get("_contact_heads")
+
+    @property
+    def contact_oracle_readouts(self) -> nn.ModuleDict | None:
+        return self.__dict__.get("_contact_oracle_readouts")
+
+    @property
+    def pooled_scorer_modules(self) -> nn.ModuleDict | None:
+        return self.__dict__.get("_pooled_scorer_modules")
+
+    @property
+    def interaction_scorer_modules(self) -> nn.ModuleDict | None:
+        return self.__dict__.get("_interaction_scorer_modules")
+
+    @property
+    def query_slot_projector(self) -> LatentSlotProjector | None:
+        return self.__dict__.get("_query_slot_projector")
+
+    @property
+    def document_slot_projector(self) -> LatentSlotProjector | None:
+        return self.__dict__.get("_document_slot_projector")
+
+    @property
+    def slot_compatibility_modules(self) -> nn.ModuleDict | None:
+        return self.__dict__.get("_slot_compatibility_modules")
+
+    def _init_document_encoder(
+        self,
+        model_name_or_path: str | None,
+        device: str | None,
+        loaded_from_dual_checkpoint: bool,
+        cache_folder: str | None,
+        revision: str | None,
+        local_files_only: bool,
+        token: bool | str | None,
+        use_auth_token: bool | str | None,
+        trust_remote_code: bool,
+        model_kwargs: dict | None,
+        tokenizer_kwargs: dict | None,
+        config_kwargs: dict | None,
+        embedding_size: int,
+        bias: bool,
+    ) -> None:
+        document_encoder_dir = self._document_encoder_dir_path(model_name_or_path)
+        has_document_encoder_dir = (
+            document_encoder_dir is not None
+            and (document_encoder_dir / "modules.json").exists()
+        )
+        if has_document_encoder_dir:
+            document_modules = self._load_document_encoder_modules(
+                document_encoder_dir=document_encoder_dir,
+                device=device,
+            )
+        elif self.encoder_architecture == "dual_esm":
+            document_modules = nn.ModuleDict(
+                [
+                    (module_name, copy.deepcopy(module))
+                    for module_name, module in self._modules.items()
+                ]
+            )
+        elif self.encoder_architecture == "esm_igbert":
+            document_modules = self._build_document_encoder_modules(
+                cache_folder=cache_folder,
+                revision=revision,
+                local_files_only=local_files_only,
+                token=token,
+                use_auth_token=use_auth_token,
+                trust_remote_code=trust_remote_code,
+                model_kwargs=model_kwargs,
+                tokenizer_kwargs=tokenizer_kwargs,
+                config_kwargs=config_kwargs,
+                embedding_size=embedding_size,
+                bias=bias,
+            )
+        else:
+            raise ValueError(f"Unsupported encoder_architecture={self.encoder_architecture!r}.")
+        object.__setattr__(self, "_document_modules", document_modules)
+
+        state_path = self._document_encoder_state_path(model_name_or_path)
+        if (
+            not has_document_encoder_dir
+            and state_path is not None
+            and state_path.exists()
+        ):
+            document_state = torch.load(state_path, map_location="cpu")
+            document_modules.load_state_dict(document_state)
+        elif (
+            not has_document_encoder_dir
+            and loaded_from_dual_checkpoint
+            and self.encoder_architecture == "dual_esm"
+        ):
+            raise FileNotFoundError(
+                "Dual-encoder ColBERT checkpoint is missing "
+                f"{DOCUMENT_ENCODER_STATE_NAME}."
+            )
+        self._prepare_document_encoder()
+        document_modules.to(device if device is not None else self.device)
+
+    def _build_document_encoder_modules(
+        self,
+        cache_folder: str | None,
+        revision: str | None,
+        local_files_only: bool,
+        token: bool | str | None,
+        use_auth_token: bool | str | None,
+        trust_remote_code: bool,
+        model_kwargs: dict | None,
+        tokenizer_kwargs: dict | None,
+        config_kwargs: dict | None,
+        embedding_size: int,
+        bias: bool,
+    ) -> nn.ModuleDict:
+        document_transformer = self._load_auto_model(
+            model_name_or_path=self.document_model_name_or_path,
+            token=token,
+            cache_folder=cache_folder,
+            revision=revision,
+            trust_remote_code=trust_remote_code,
+            local_files_only=local_files_only,
+            model_kwargs=model_kwargs,
+            tokenizer_kwargs=tokenizer_kwargs,
+            config_kwargs=config_kwargs,
+        )[0]
+        hidden_size = document_transformer.get_word_embedding_dimension()
+        return nn.ModuleDict(
+            [
+                ("0", document_transformer),
+                (
+                    "1",
+                    Dense(
+                        in_features=hidden_size,
+                        out_features=embedding_size,
+                        bias=bias,
+                    ),
+                ),
+            ]
+        )
+
+    @staticmethod
+    def _load_document_encoder_modules(
+        document_encoder_dir: Path,
+        device: str | None,
+    ) -> nn.ModuleDict:
+        document_model = SentenceTransformer(
+            model_name_or_path=str(document_encoder_dir),
+            device=device,
+        )
+        document_modules = nn.ModuleDict()
+        for module_name, module in document_model._modules.items():
+            if isinstance(module, DenseSentenceTransformer) and not isinstance(module, Dense):
+                module = Dense.from_sentence_transformers(dense=module)
+            document_modules[module_name] = module
+        return document_modules
+
+    def _prepare_document_encoder(self) -> None:
+        document_transformer = self._document_first_module()
+        tokenizer = document_transformer.tokenizer
+        try:
+            document_transformer.auto_model.resize_token_embeddings(len(tokenizer))
+            tokenizer.add_tokens([self.document_prefix])
+            document_transformer.auto_model.resize_token_embeddings(len(tokenizer))
+        except NotImplementedError:
+            logger.warning(
+                "The document tokenizer does not support resizing token embeddings; "
+                "the document prefix token has not been added to vocabulary."
+            )
+        if tokenizer.mask_token_id is not None:
+            tokenizer.pad_token_id = tokenizer.mask_token_id
+        elif tokenizer.eos_token_id is not None:
+            tokenizer.pad_token_id = tokenizer.eos_token_id
+        self.document_prefix_id = tokenizer.convert_tokens_to_ids(self.document_prefix)
+
+    @staticmethod
+    def _document_encoder_state_path(
+        model_name_or_path: str | None,
+    ) -> Path | None:
+        if model_name_or_path is None:
+            return None
+        model_path = Path(model_name_or_path)
+        if not model_path.exists():
+            return None
+        config_root = model_path if model_path.is_dir() else model_path.parent
+        return config_root / DOCUMENT_ENCODER_STATE_NAME
+
+    @staticmethod
+    def _document_encoder_dir_path(
+        model_name_or_path: str | None,
+    ) -> Path | None:
+        if model_name_or_path is None:
+            return None
+        model_path = Path(model_name_or_path)
+        if not model_path.exists():
+            return None
+        config_root = model_path if model_path.is_dir() else model_path.parent
+        return config_root / DOCUMENT_ENCODER_DIR_NAME
+
+    def _document_first_module(self):
+        if self.document_modules is None:
+            raise RuntimeError("Document encoder is not initialized.")
+        return next(iter(self.document_modules.values()))
+
+    def _document_last_module(self):
+        if self.document_modules is None:
+            raise RuntimeError("Document encoder is not initialized.")
+        return next(reversed(self.document_modules.values()))
+
+    @staticmethod
+    def _module_output_dim(module) -> int:
+        if hasattr(module, "out_features"):
+            return int(module.out_features)
+        if hasattr(module, "get_word_embedding_dimension"):
+            return int(module.get_word_embedding_dimension())
+        raise AttributeError(
+            f"Cannot infer output dimension from module type {type(module).__name__}."
+        )
+
+    @staticmethod
+    def _contact_head_state_path(model_name_or_path: str | None) -> Path | None:
+        if model_name_or_path is None:
+            return None
+        model_path = Path(model_name_or_path)
+        if not model_path.exists():
+            return None
+        config_root = model_path if model_path.is_dir() else model_path.parent
+        return config_root / CONTACT_HEAD_STATE_NAME
+
+    def _init_contact_heads(
+        self,
+        embedding_size: int,
+        model_name_or_path: str | None,
+        device: str | None,
+    ) -> None:
+        contact_heads = nn.ModuleDict(
+            {
+                "query": nn.Linear(embedding_size, 1),
+                "document": nn.Linear(embedding_size, 1),
+            }
+        )
+
+        state_path = self._contact_head_state_path(model_name_or_path)
+        if state_path is not None and state_path.exists():
+            contact_state = torch.load(state_path, map_location="cpu")
+            contact_heads["query"].load_state_dict(contact_state["query_contact_head"])
+            contact_heads["document"].load_state_dict(
+                contact_state["document_contact_head"]
+            )
+        object.__setattr__(self, "_contact_heads", contact_heads)
+        contact_heads.to(device if device is not None else self.device)
+
+    @staticmethod
+    def _contact_oracle_readout_state_path(
+        model_name_or_path: str | None,
+    ) -> Path | None:
+        if model_name_or_path is None:
+            return None
+        model_path = Path(model_name_or_path)
+        if not model_path.exists():
+            return None
+        config_root = model_path if model_path.is_dir() else model_path.parent
+        return config_root / CONTACT_ORACLE_READOUT_STATE_NAME
+
+    def _init_contact_oracle_readout(
+        self,
+        embedding_size: int,
+        model_name_or_path: str | None,
+        device: str | None,
+    ) -> None:
+        readouts = nn.ModuleDict(
+            {
+                "query": ContactPMAReadout(
+                    embedding_size=embedding_size,
+                    num_seeds=self.pma_num_seeds,
+                    num_heads=self.pma_num_heads,
+                ),
+                "document": ContactPMAReadout(
+                    embedding_size=embedding_size,
+                    num_seeds=self.pma_num_seeds,
+                    num_heads=self.pma_num_heads,
+                ),
+            }
+        )
+        scorer_modules = nn.ModuleDict()
+        if self.pooled_scorer == "bilinear_lowrank":
+            scorer_modules["query"] = nn.Linear(
+                embedding_size,
+                self.bilinear_rank,
+                bias=False,
+            )
+            scorer_modules["document"] = nn.Linear(
+                embedding_size,
+                self.bilinear_rank,
+                bias=False,
+            )
+
+        state_path = self._contact_oracle_readout_state_path(model_name_or_path)
+        if state_path is not None and state_path.exists():
+            readout_state = torch.load(state_path, map_location="cpu")
+            readouts.load_state_dict(readout_state["readouts"])
+            if "scorer_modules" in readout_state and len(scorer_modules) > 0:
+                scorer_modules.load_state_dict(readout_state["scorer_modules"])
+
+        object.__setattr__(self, "_contact_oracle_readouts", readouts)
+        object.__setattr__(self, "_pooled_scorer_modules", scorer_modules)
+        target_device = device if device is not None else self.device
+        readouts.to(target_device)
+        scorer_modules.to(target_device)
+
+    @staticmethod
+    def _interaction_scorer_state_path(
+        model_name_or_path: str | None,
+    ) -> Path | None:
+        if model_name_or_path is None:
+            return None
+        model_path = Path(model_name_or_path)
+        if not model_path.exists():
+            return None
+        config_root = model_path if model_path.is_dir() else model_path.parent
+        return config_root / INTERACTION_SCORER_STATE_NAME
+
+    @staticmethod
+    def _slot_retrieval_state_path(
+        model_name_or_path: str | None,
+    ) -> Path | None:
+        if model_name_or_path is None:
+            return None
+        model_path = Path(model_name_or_path)
+        if not model_path.exists():
+            return None
+        config_root = model_path if model_path.is_dir() else model_path.parent
+        return config_root / SLOT_RETRIEVAL_STATE_NAME
+
+    def _init_interaction_scorer(
+        self,
+        query_embedding_size: int,
+        document_embedding_size: int,
+        model_name_or_path: str | None,
+        device: str | None,
+    ) -> None:
+        scorer_modules = nn.ModuleDict(
+            {
+                "query": nn.Linear(
+                    query_embedding_size,
+                    self.interaction_rank,
+                    bias=False,
+                ),
+                "document": nn.Linear(
+                    document_embedding_size,
+                    self.interaction_rank,
+                    bias=False,
+                ),
+            }
+        )
+        state_path = self._interaction_scorer_state_path(model_name_or_path)
+        if state_path is not None and state_path.exists():
+            scorer_modules.load_state_dict(torch.load(state_path, map_location="cpu"))
+        object.__setattr__(self, "_interaction_scorer_modules", scorer_modules)
+        scorer_modules.to(device if device is not None else self.device)
+
+    def _interaction_projector(self, is_query: bool):
+        if self.interaction_scorer == "dot":
+            return None
+        if self.interaction_scorer_modules is None:
+            raise RuntimeError(
+                "bilinear_lowrank interaction scorer requires projection modules."
+            )
+        return self.interaction_scorer_modules["query" if is_query else "document"]
+
+    def _init_slot_retrieval_modules(
+        self,
+        query_embedding_size: int,
+        document_embedding_size: int,
+        model_name_or_path: str | None,
+        device: str | None,
+        loaded_from_slot_checkpoint: bool,
+    ) -> None:
+        query_slot_projector = LatentSlotProjector(
+            input_dim=query_embedding_size,
+            slot_dim=self.slot_dim,
+            num_slots=self.num_query_slots,
+        )
+        document_slot_projector = LatentSlotProjector(
+            input_dim=document_embedding_size,
+            slot_dim=self.slot_dim,
+            num_slots=self.num_document_slots,
+        )
+        compatibility_modules = nn.ModuleDict(
+            {
+                "query": nn.Linear(
+                    self.slot_dim,
+                    self.slot_compatibility_rank,
+                    bias=False,
+                ),
+                "document": nn.Linear(
+                    self.slot_dim,
+                    self.slot_compatibility_rank,
+                    bias=False,
+                ),
+            }
+        )
+        state_path = self._slot_retrieval_state_path(model_name_or_path)
+        if state_path is not None and state_path.exists():
+            state = torch.load(state_path, map_location="cpu")
+            query_slot_projector.load_state_dict(state["query_slot_projector"])
+            document_slot_projector.load_state_dict(state["document_slot_projector"])
+            compatibility_modules.load_state_dict(state["compatibility_modules"])
+        elif (
+            loaded_from_slot_checkpoint
+            and state_path is not None
+            and state_path.parent.exists()
+        ):
+            raise FileNotFoundError(
+                "slot_retrieval checkpoint is missing "
+                f"{SLOT_RETRIEVAL_STATE_NAME}."
+            )
+        object.__setattr__(self, "_query_slot_projector", query_slot_projector)
+        object.__setattr__(self, "_document_slot_projector", document_slot_projector)
+        object.__setattr__(self, "_slot_compatibility_modules", compatibility_modules)
+        target_device = device if device is not None else self.device
+        query_slot_projector.to(target_device)
+        document_slot_projector.to(target_device)
+        compatibility_modules.to(target_device)
+
+    def _slot_projector(self, is_query: bool) -> LatentSlotProjector:
+        projector = self.query_slot_projector if is_query else self.document_slot_projector
+        if projector is None:
+            raise RuntimeError("slot_retrieval requires initialized slot projectors.")
+        return projector
+
+    def _slot_compatibility_projector(self, is_query: bool):
+        if self.slot_compatibility_modules is None:
+            raise RuntimeError("slot_retrieval requires compatibility projection modules.")
+        return self.slot_compatibility_modules["query" if is_query else "document"]
+
+    def _special_token_mask(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        is_query: bool,
+    ) -> torch.Tensor:
+        if attention_mask is None:
+            valid_mask = torch.ones_like(input_ids, dtype=torch.bool)
+        else:
+            valid_mask = attention_mask.to(device=input_ids.device).bool()
+        tokenizer = (
+            self.tokenizer
+            if is_query or self.encoder_architecture == "shared_esm"
+            else self._document_first_module().tokenizer
+        )
+        special_ids = set(getattr(tokenizer, "all_special_ids", []))
+        prefix_id = self.query_prefix_id if is_query else self.document_prefix_id
+        invalid_mask = input_ids.eq(prefix_id)
+        for token_id in special_ids:
+            invalid_mask = torch.logical_or(invalid_mask, input_ids.eq(token_id))
+        return torch.logical_and(valid_mask, ~invalid_mask)
+
+    def score_slot_embeddings(
+        self,
+        query_embeddings: torch.Tensor,
+        document_embeddings: torch.Tensor,
+        query_mask: torch.Tensor | None = None,
+        document_mask: torch.Tensor | None = None,
+        query_slot_residue_mask: torch.Tensor | None = None,
+        document_slot_residue_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return slot_retrieval_scores(
+            queries_embeddings=query_embeddings,
+            documents_embeddings=document_embeddings,
+            queries_mask=query_mask,
+            documents_mask=document_mask,
+            query_slot_residue_mask=query_slot_residue_mask,
+            document_slot_residue_mask=document_slot_residue_mask,
+            query_slot_projector=self._slot_projector(is_query=True),
+            document_slot_projector=self._slot_projector(is_query=False),
+            query_projector=self._slot_compatibility_projector(is_query=True),
+            document_projector=self._slot_compatibility_projector(is_query=False),
+            normalize_projected_slots=self.slot_normalize_projections,
+        )
+
+    def score_token_embeddings(
+        self,
+        query_embeddings: torch.Tensor,
+        document_embeddings: torch.Tensor,
+        query_mask: torch.Tensor | None = None,
+        document_mask: torch.Tensor | None = None,
+        query_slot_residue_mask: torch.Tensor | None = None,
+        document_slot_residue_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if self.scoring_architecture == "slot_retrieval":
+            return self.score_slot_embeddings(
+                query_embeddings=query_embeddings,
+                document_embeddings=document_embeddings,
+                query_mask=query_mask,
+                document_mask=document_mask,
+                query_slot_residue_mask=query_slot_residue_mask,
+                document_slot_residue_mask=document_slot_residue_mask,
+            )
+        return colbert_scores(
+            queries_embeddings=query_embeddings,
+            documents_embeddings=document_embeddings,
+            queries_mask=query_mask,
+            documents_mask=document_mask,
+            query_projector=self._interaction_projector(is_query=True),
+            document_projector=self._interaction_projector(is_query=False),
+        )
+
+    def pairwise_token_interaction_maps(
+        self,
+        query_embeddings: torch.Tensor,
+        document_embeddings: torch.Tensor,
+    ) -> torch.Tensor:
+        return colbert_similarity_maps_pairwise(
+            queries_embeddings=query_embeddings,
+            documents_embeddings=document_embeddings,
+            query_projector=self._interaction_projector(is_query=True),
+            document_projector=self._interaction_projector(is_query=False),
+        )
+
+    def readout_contact_embeddings(
+        self,
+        token_embeddings: torch.Tensor,
+        contact_mask: torch.Tensor,
+        is_query: bool,
+    ) -> torch.Tensor:
+        if self.contact_oracle_readouts is None:
+            raise RuntimeError(
+                "contact_oracle_pma requires initialized PMA readout modules."
+            )
+        key = "query" if is_query else "document"
+        pooled = self.contact_oracle_readouts[key](token_embeddings, contact_mask)
+        if self.pooled_scorer == "bilinear_lowrank":
+            if self.pooled_scorer_modules is None:
+                raise RuntimeError(
+                    "bilinear_lowrank scorer requires scorer projection modules."
+                )
+            pooled = self.pooled_scorer_modules[key](pooled)
+        return pooled
+
+    def score_pooled_vectors(
+        self,
+        query_vectors: torch.Tensor,
+        document_vectors: torch.Tensor,
+    ) -> torch.Tensor:
+        if query_vectors.ndim != 2 or document_vectors.ndim != 2:
+            raise ValueError(
+                "Pooled vector scoring expects two 2D tensors, got "
+                f"{tuple(query_vectors.shape)} and {tuple(document_vectors.shape)}."
+            )
+        return query_vectors @ document_vectors.T
+
+    def _forward_document_encoder(
+        self,
+        input: dict[str, torch.Tensor],
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        if self.document_modules is None:
+            raise RuntimeError("Document encoder is not initialized.")
+        output = input
+        for module_name, module in self.document_modules.items():
+            module_kwargs = kwargs.get(module_name, {})
+            output = module(output, **module_kwargs)
+        return output
+
+    def forward(
+        self,
+        input: dict[str, torch.Tensor],
+        is_query: bool | None = None,
+        contact_readout_mask: torch.Tensor | None = None,
+        **kwargs,
+    ) -> dict[str, torch.Tensor]:
+        if self.encoder_sharing != "dual" or is_query is not False:
+            output = super().forward(input, **kwargs)
+        else:
+            output = self._forward_document_encoder(input=input, **kwargs)
+        if self.scoring_architecture == "slot_retrieval":
+            residue_mask = self._special_token_mask(
+                input_ids=output["input_ids"],
+                attention_mask=output.get("attention_mask"),
+                is_query=is_query is not False,
+            )
+            output["token_embeddings"] = (
+                output["token_embeddings"]
+                * residue_mask.unsqueeze(-1).to(dtype=output["token_embeddings"].dtype)
+            )
+            output["residue_mask"] = residue_mask
+            if "slot_residue_mask" in input:
+                output["slot_residue_mask"] = input["slot_residue_mask"].to(
+                    device=residue_mask.device,
+                ).bool()
+        if getattr(self, "contact_supervision", False):
+            if self.contact_heads is None:
+                raise RuntimeError("Contact supervision is enabled without contact heads.")
+            contact_head = (
+                self.contact_heads["query"]
+                if is_query is not False
+                else self.contact_heads["document"]
+            )
+            output["contact_logits"] = contact_head(
+                output["token_embeddings"]
+            ).squeeze(-1)
+        if contact_readout_mask is not None:
+            normalized_embeddings = F.normalize(
+                output["token_embeddings"],
+                p=2,
+                dim=-1,
+            )
+            output["pooled_embedding"] = self.readout_contact_embeddings(
+                normalized_embeddings,
+                contact_readout_mask,
+                is_query=is_query is not False,
+            )
+        return output
+
+    def named_parameters(
+        self,
+        prefix: str = "",
+        recurse: bool = True,
+        remove_duplicate: bool = True,
+    ):
+        yield from super().named_parameters(
+            prefix=prefix,
+            recurse=recurse,
+            remove_duplicate=remove_duplicate,
+        )
+        if (
+            getattr(self, "encoder_sharing", "shared") != "dual"
+            or self.document_modules is None
+        ):
+            pass
+        else:
+            document_prefix = f"{prefix}.document_encoder" if prefix else "document_encoder"
+            for name, parameter in self.document_modules.named_parameters(
+                prefix=document_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+        if self.contact_heads is not None:
+            contact_prefix = f"{prefix}.contact_heads" if prefix else "contact_heads"
+            for name, parameter in self.contact_heads.named_parameters(
+                prefix=contact_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+        if self.contact_oracle_readouts is not None:
+            readout_prefix = (
+                f"{prefix}.contact_oracle_readouts"
+                if prefix
+                else "contact_oracle_readouts"
+            )
+            for name, parameter in self.contact_oracle_readouts.named_parameters(
+                prefix=readout_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+        if self.pooled_scorer_modules is not None:
+            scorer_prefix = (
+                f"{prefix}.pooled_scorer_modules"
+                if prefix
+                else "pooled_scorer_modules"
+            )
+            for name, parameter in self.pooled_scorer_modules.named_parameters(
+                prefix=scorer_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+        if self.interaction_scorer_modules is not None:
+            scorer_prefix = (
+                f"{prefix}.interaction_scorer_modules"
+                if prefix
+                else "interaction_scorer_modules"
+            )
+            for name, parameter in self.interaction_scorer_modules.named_parameters(
+                prefix=scorer_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+        if self.query_slot_projector is not None:
+            slot_prefix = f"{prefix}.query_slot_projector" if prefix else "query_slot_projector"
+            for name, parameter in self.query_slot_projector.named_parameters(
+                prefix=slot_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+        if self.document_slot_projector is not None:
+            slot_prefix = (
+                f"{prefix}.document_slot_projector"
+                if prefix
+                else "document_slot_projector"
+            )
+            for name, parameter in self.document_slot_projector.named_parameters(
+                prefix=slot_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+        if self.slot_compatibility_modules is not None:
+            slot_prefix = (
+                f"{prefix}.slot_compatibility_modules"
+                if prefix
+                else "slot_compatibility_modules"
+            )
+            for name, parameter in self.slot_compatibility_modules.named_parameters(
+                prefix=slot_prefix,
+                recurse=recurse,
+                remove_duplicate=remove_duplicate,
+            ):
+                yield name, parameter
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.document_modules is not None:
+            self.document_modules.train(mode)
+        if self.contact_heads is not None:
+            self.contact_heads.train(mode)
+        if self.contact_oracle_readouts is not None:
+            self.contact_oracle_readouts.train(mode)
+        if self.pooled_scorer_modules is not None:
+            self.pooled_scorer_modules.train(mode)
+        if self.interaction_scorer_modules is not None:
+            self.interaction_scorer_modules.train(mode)
+        if self.query_slot_projector is not None:
+            self.query_slot_projector.train(mode)
+        if self.document_slot_projector is not None:
+            self.document_slot_projector.train(mode)
+        if self.slot_compatibility_modules is not None:
+            self.slot_compatibility_modules.train(mode)
+        return self
+
+    def to(self, *args, **kwargs):
+        super().to(*args, **kwargs)
+        if self.document_modules is not None:
+            self.document_modules.to(*args, **kwargs)
+        if self.contact_heads is not None:
+            self.contact_heads.to(*args, **kwargs)
+        if self.contact_oracle_readouts is not None:
+            self.contact_oracle_readouts.to(*args, **kwargs)
+        if self.pooled_scorer_modules is not None:
+            self.pooled_scorer_modules.to(*args, **kwargs)
+        if self.interaction_scorer_modules is not None:
+            self.interaction_scorer_modules.to(*args, **kwargs)
+        if self.query_slot_projector is not None:
+            self.query_slot_projector.to(*args, **kwargs)
+        if self.document_slot_projector is not None:
+            self.document_slot_projector.to(*args, **kwargs)
+        if self.slot_compatibility_modules is not None:
+            self.slot_compatibility_modules.to(*args, **kwargs)
+        return self
 
     @staticmethod
     def insert_prefix_token(input_ids: torch.Tensor, prefix_id: int) -> torch.Tensor:
@@ -704,7 +1915,7 @@ class ColBERT(SentenceTransformer):
 
             with torch.no_grad():
                 # TODO: add the truncate/sliding window logic here
-                out_features = self.forward(input=features)
+                out_features = self.forward(input=features, is_query=is_query)
                 if self.device.type == "hpu":
                     out_features = copy.deepcopy(out_features)
 
@@ -1094,7 +2305,12 @@ class ColBERT(SentenceTransformer):
         """
         # Set max sequence length based on whether the input is a query or document
         max_length = self.query_length if is_query else self.document_length
-        self._first_module().max_seq_length = (
+        transformer_module = (
+            self._first_module()
+            if is_query or self.encoder_architecture == "shared_esm"
+            else self._document_first_module()
+        )
+        transformer_module.max_seq_length = (
             max_length - 1
         )  # Subtract 1 for the prefix token
 
@@ -1106,7 +2322,7 @@ class ColBERT(SentenceTransformer):
         )
 
         # Tokenize the texts
-        tokenized_outputs = self._first_module().tokenize(texts, **tokenize_args)
+        tokenized_outputs = transformer_module.tokenize(texts, **tokenize_args)
 
         # Determine prefix ID based on input type
         prefix_id = self.query_prefix_id if is_query else self.document_prefix_id
@@ -1171,7 +2387,106 @@ class ColBERT(SentenceTransformer):
             config["attend_to_expansion_tokens"] = self.attend_to_expansion_tokens
             config["skiplist_words"] = self.skiplist_words
             config["do_query_expansion"] = self.do_query_expansion
+            config["encoder_sharing"] = self.encoder_sharing
+            config["encoder_architecture"] = self.encoder_architecture
+            config["scoring_architecture"] = self.scoring_architecture
+            config["pooled_scorer"] = self.pooled_scorer
+            config["interaction_scorer"] = self.interaction_scorer
+            config["interaction_rank"] = self.interaction_rank
+            config["pma_num_seeds"] = self.pma_num_seeds
+            config["pma_num_heads"] = self.pma_num_heads
+            config["bilinear_rank"] = self.bilinear_rank
+            config["num_query_slots"] = self.num_query_slots
+            config["num_document_slots"] = self.num_document_slots
+            config["slot_dim"] = self.slot_dim
+            config["slot_compatibility"] = self.slot_compatibility
+            config["slot_compatibility_rank"] = self.slot_compatibility_rank
+            config["slot_normalize_projections"] = self.slot_normalize_projections
+            config["slot_document_mask_mode"] = getattr(
+                self,
+                "slot_document_mask_mode",
+                "none",
+            )
+            formatter_config = getattr(self, "phase1_formatter_config", None)
+            if formatter_config is not None:
+                config["formatter"] = formatter_config
+                config.update(formatter_config)
+            config["query_model_name_or_path"] = self.query_model_name_or_path
+            config["document_model_name_or_path"] = self.document_model_name_or_path
+            config["contact_supervision"] = getattr(
+                self,
+                "contact_supervision",
+                False,
+            )
             json.dump(config, fOut, indent=2)
+
+        if self.encoder_architecture != "shared_esm":
+            if self.document_modules is None:
+                raise RuntimeError("Cannot save dual ColBERT without document encoder.")
+            document_model = SentenceTransformer(
+                modules=[module for module in self.document_modules.values()]
+            )
+            document_model.save(
+                os.path.join(path, DOCUMENT_ENCODER_DIR_NAME),
+                create_model_card=False,
+                safe_serialization=safe_serialization,
+            )
+            torch.save(
+                self.document_modules.state_dict(),
+                os.path.join(path, DOCUMENT_ENCODER_STATE_NAME),
+            )
+        if getattr(self, "contact_supervision", False):
+            if self.contact_heads is None:
+                raise RuntimeError("Cannot save contact-supervised ColBERT without contact heads.")
+            torch.save(
+                {
+                    "query_contact_head": self.contact_heads["query"].state_dict(),
+                    "document_contact_head": self.contact_heads["document"].state_dict(),
+                },
+                os.path.join(path, CONTACT_HEAD_STATE_NAME),
+            )
+        if self.scoring_architecture == "contact_oracle_pma":
+            if self.contact_oracle_readouts is None:
+                raise RuntimeError(
+                    "Cannot save contact_oracle_pma ColBERT without PMA readouts."
+                )
+            torch.save(
+                {
+                    "readouts": self.contact_oracle_readouts.state_dict(),
+                    "scorer_modules": (
+                        self.pooled_scorer_modules.state_dict()
+                        if self.pooled_scorer_modules is not None
+                        else {}
+                    ),
+                },
+                os.path.join(path, CONTACT_ORACLE_READOUT_STATE_NAME),
+            )
+        if self.interaction_scorer == "bilinear_lowrank":
+            if self.interaction_scorer_modules is None:
+                raise RuntimeError(
+                    "Cannot save bilinear_lowrank interaction scorer without modules."
+                )
+            torch.save(
+                self.interaction_scorer_modules.state_dict(),
+                os.path.join(path, INTERACTION_SCORER_STATE_NAME),
+            )
+        if self.scoring_architecture == "slot_retrieval":
+            if (
+                self.query_slot_projector is None
+                or self.document_slot_projector is None
+                or self.slot_compatibility_modules is None
+            ):
+                raise RuntimeError(
+                    "Cannot save slot_retrieval ColBERT without slot modules."
+                )
+            torch.save(
+                {
+                    "query_slot_projector": self.query_slot_projector.state_dict(),
+                    "document_slot_projector": self.document_slot_projector.state_dict(),
+                    "compatibility_modules": self.slot_compatibility_modules.state_dict(),
+                },
+                os.path.join(path, SLOT_RETRIEVAL_STATE_NAME),
+            )
 
     def _load_auto_model(
         self,
@@ -1324,6 +2639,20 @@ class ColBERT(SentenceTransformer):
                 self.skiplist_words = self._model_config["skiplist_words"]
             if "do_query_expansion" in self._model_config:
                 self.do_query_expansion = self._model_config["do_query_expansion"]
+            if "encoder_architecture" in self._model_config:
+                self.encoder_architecture = self._model_config["encoder_architecture"]
+            if "encoder_sharing" in self._model_config:
+                self.encoder_sharing = self._model_config["encoder_sharing"]
+            if "query_model_name_or_path" in self._model_config:
+                self.query_model_name_or_path = self._model_config[
+                    "query_model_name_or_path"
+                ]
+            if "document_model_name_or_path" in self._model_config:
+                self.document_model_name_or_path = self._model_config[
+                    "document_model_name_or_path"
+                ]
+            if "contact_supervision" in self._model_config:
+                self.contact_supervision = self._model_config["contact_supervision"]
 
         return [
             module
